@@ -1,4 +1,2 @@
-github.com/google/flatbuffers v26.12.11+incompatible h1:TVKk3nLUT45eQ4npklf+PGqb8puLu1zpybP692IaVtk=
-github.com/google/flatbuffers v26.12.11+incompatible/go.mod h1:1AeVuKshWv4vARoZatz6mlQ0JxURH0Kv5+zNeJKJCa8=
 github.com/mlange-42/ark v0.8.4 h1:7ol926oWiJx2vR29YJc4JJOhTtsZLsRXwLJuZdTiOfo=
 github.com/mlange-42/ark v0.8.4/go.mod h1:gkS9cuklENPTmSjL2z4DcJgJsIVqF1yNwFlx48Hz/Sw=
