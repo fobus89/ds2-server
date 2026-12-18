@@ -23,7 +23,7 @@ import (
 
 const (
 	world    = 2000 // должно совпадать с -world у шлюза
-	edge     = 150  // ближе этого к краю бот разворачивается
+	edge     = 25   // ближе этого к краю бот разворачивается
 	sendRate = 30   // вводов в секунду от каждого бота
 )
 
@@ -34,7 +34,14 @@ type bot struct {
 
 	seq      uint32
 	mx, mz   float32
+	idle     bool // стоит на месте
 	nextTurn time.Time
+
+	// Свой маленький мир: кого бот сейчас видит.
+	// Раньше сервер слал всех каждый тик, теперь только изменения,
+	// поэтому помнить соседей должен клиент.
+	world    map[uint32]proto.Entity
+	lastTick uint32 // снапшоты старше этого — опоздавшие
 
 	// пишет читающая горутина, читает отправляющая
 	x, z atomic.Int64
@@ -46,12 +53,14 @@ var (
 	sent  atomic.Int64 // отправлено вводов
 	recvd atomic.Int64 // получено снапшотов
 	joins atomic.Int64 // сколько ботов вошло
+	stale atomic.Int64 // снапшотов выброшено как опоздавшие
 )
 
 func main() {
 	n := flag.Int("n", 100, "сколько ботов")
 	addr := flag.String("addr", "127.0.0.1:7777", "адрес шлюза")
 	secs := flag.Int("t", 0, "сколько секунд ходить; 0 — пока не остановишь (Ctrl+C)")
+	idle := flag.Float64("idle", 0.3, "доля ботов, которые стоят на месте (как в игре: торгуют, болтают, афк)")
 	flag.Parse()
 
 	stop := time.Now().Add(100 * time.Hour)
@@ -65,7 +74,9 @@ func main() {
 		if err != nil {
 			log.Fatalf("бот %d: %v", i, err)
 		}
-		b := &bot{idx: i, conn: conn, rnd: rand.New(rand.NewPCG(uint64(i)+1, 42))}
+		b := &bot{idx: i, conn: conn, rnd: rand.New(rand.NewPCG(uint64(i)+1, 42)),
+			world: map[uint32]proto.Entity{}}
+		b.idle = b.rnd.Float64() < *idle
 		b.mx, b.mz = randDir(b.rnd)
 		bots = append(bots, b)
 		go b.read()
@@ -97,17 +108,40 @@ func randDir(r *rand.Rand) (float32, float32) {
 }
 
 func (b *bot) sendInput(now time.Time) {
+	if b.idle {
+		// Стоящий игрок всё равно шлёт ввод, просто нулевой:
+		// так сервер видит, что он жив, но версия его не меняется.
+		b.seq++
+		var buf proto.Buf
+		buf.U8(proto.CInput)
+		buf.U32(b.seq)
+		buf.F32(0)
+		buf.F32(0)
+		buf.U8(0)
+		if _, err := b.conn.Write(buf.B); err == nil {
+			sent.Add(1)
+		}
+		return
+	}
 	if now.After(b.nextTurn) {
 		b.mx, b.mz = randDir(b.rnd)
 		b.nextTurn = now.Add(time.Duration(2+b.rnd.IntN(6)) * time.Second)
 	}
-	// У края разворачиваемся, иначе все сползутся в угол.
+	// У самого края разворачиваемся. Полосу разворота держим узкой:
+	// широкая загоняет ботов в середину карты, потому что развернувшийся
+	// идёт внутрь весь остаток своего отрезка, а он длиной до полутора
+	// километров. Тогда края пустеют, и нагрузка перестаёт быть ровной.
 	x, z := float32(b.x.Load()), float32(b.z.Load())
-	if x < edge && b.mx < 0 || x > world-edge && b.mx > 0 {
-		b.mx = -b.mx
+	turned := false
+	if x < proto.WorldMinX+edge && b.mx < 0 || x > proto.WorldMaxX-edge && b.mx > 0 {
+		b.mx, turned = -b.mx, true
 	}
-	if z < edge && b.mz < 0 || z > world-edge && b.mz > 0 {
-		b.mz = -b.mz
+	if z < proto.WorldMinZ+edge && b.mz < 0 || z > proto.WorldMaxZ-edge && b.mz > 0 {
+		b.mz, turned = -b.mz, true
+	}
+	if turned {
+		// И отрезок начинаем заново, чтобы не улетать от стены насквозь.
+		b.nextTurn = now.Add(time.Duration(1+b.rnd.IntN(3)) * time.Second)
 	}
 
 	b.seq++
@@ -140,19 +174,37 @@ func (b *bot) read() {
 
 		case proto.SSnapshot:
 			recvd.Add(1)
-			_, _, hub, cnt := r.U32(), r.U32(), r.U8(), r.U16()
-			others := 0
-			for i := 0; i < int(cnt) && !r.Err; i++ {
+			tick, _, hub, nUpd := r.U32(), r.U32(), r.U8(), r.U16()
+			// Снапшот теперь дельта, и применять её задом наперёд нельзя:
+			// картина мира у клиента испортится. UDP пакеты переставляет,
+			// так что опоздавшие просто выбрасываем.
+			// Сменился хаб — старое забываем сразу, иначе соседи
+			// с прошлого хаба зависнут навсегда. И отсчёт тиков
+			// начинаем заново: у нового хаба он свой.
+			if int32(hub) != b.hub.Load() {
+				clear(b.world)
+				b.hub.Store(int32(hub))
+				b.lastTick = 0
+			}
+			if tick <= b.lastTick {
+				stale.Add(1)
+				continue
+			}
+			b.lastTick = tick
+			for i := 0; i < int(nUpd) && !r.Err; i++ {
 				e := r.Entity()
 				if e.Flags&proto.FlagSelf != 0 {
 					b.x.Store(int64(e.X))
 					b.z.Store(int64(e.Z))
-				} else {
-					others++
+					continue
 				}
+				b.world[e.ID] = e // появился или сдвинулся
 			}
-			b.hub.Store(int32(hub))
-			b.near.Store(int32(others))
+			nDel := r.U16()
+			for i := 0; i < int(nDel) && !r.Err; i++ {
+				delete(b.world, r.U32()) // пропал из виду
+			}
+			b.near.Store(int32(len(b.world)))
 		}
 	}
 }
@@ -172,7 +224,13 @@ func report(bots []*bot) {
 			totalNear += int(b.near.Load())
 		}
 		want := int64(len(bots)) * sendRate
-		fmt.Printf("боты: %d, ввод %d/с (надо %d), снапшотов %d/с (надо %d), рядом в среднем %d, по хабам %v\n",
-			len(bots), ds, want, dr, want, totalNear/max(len(bots), 1), perHub)
+		idle := 0
+		for _, b := range bots {
+			if b.idle {
+				idle++
+			}
+		}
+		fmt.Printf("боты: %d (стоят %d), ввод %d/с (надо %d), снапшотов %d/с (надо %d), опоздавших %d, рядом в среднем %d, по хабам %v\n",
+			len(bots), idle, ds, want, dr, want, stale.Swap(0), totalNear/max(len(bots), 1), perHub)
 	}
 }
